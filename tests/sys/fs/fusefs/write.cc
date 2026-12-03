@@ -1567,6 +1567,64 @@ TEST_F(WriteBackAsync, timestamps_during_setattr)
 	leak(fd);
 }
 
+/*
+ * A SETATTR that does not change the file's size, like utimensat, must not
+ * shrink a file that has been extended by writes still in the writeback
+ * cache.  The server hasn't seen those writes yet, so the size in its reply is
+ * stale.  Adopting it would discard the cached data, and the file would then
+ * be truncated on the server at close.
+ */
+TEST_F(WriteBackAsync, setattr_does_not_truncate)
+{
+	const char FULLPATH[] = "mountpoint/some_file.txt";
+	const char RELPATH[] = "some_file.txt";
+	const char *CONTENTS = "abcdefgh";
+	ssize_t bufsize = strlen(CONTENTS);
+	char readbuf[bufsize];
+	uint64_t ino = 42;
+	const struct timespec times[2] = {
+		{.tv_sec = 1000, .tv_nsec = 0},
+		{.tv_sec = 2000, .tv_nsec = 0},
+	};
+	struct stat sb;
+	int fd;
+
+	expect_lookup(RELPATH, ino, 0);
+	expect_open(ino, 0, 1);
+	EXPECT_CALL(*m_mock, process(
+		ResultOf([=](auto in) {
+			return (in.header.opcode == FUSE_SETATTR &&
+				in.header.nodeid == ino &&
+				(in.body.setattr.valid & FATTR_MTIME) != 0 &&
+				(in.body.setattr.valid & FATTR_SIZE) == 0);
+		}, Eq(true)),
+		_)
+	).WillOnce(Invoke(ReturnImmediate([=](auto in __unused, auto& out) {
+		SET_OUT_HEADER_LEN(out, attr);
+		out.body.attr.attr.ino = ino;
+		out.body.attr.attr.mode = S_IFREG | 0644;
+		/* The server has not seen the write yet */
+		out.body.attr.attr.size = 0;
+		out.body.attr.attr.atime = times[0].tv_sec;
+		out.body.attr.attr.mtime = times[1].tv_sec;
+		out.body.attr.attr_valid = UINT64_MAX;
+	})));
+
+	fd = open(FULLPATH, O_RDWR);
+	ASSERT_LE(0, fd) << strerror(errno);
+	ASSERT_EQ(bufsize, write(fd, CONTENTS, bufsize)) << strerror(errno);
+	ASSERT_EQ(0, futimens(fd, times)) << strerror(errno);
+
+	/* The size should still be what was established by write */
+	ASSERT_EQ(0, fstat(fd, &sb)) << strerror(errno);
+	EXPECT_EQ(bufsize, sb.st_size);
+	/* And the cached data should still be there */
+	ASSERT_EQ(bufsize, pread(fd, readbuf, bufsize, 0)) << strerror(errno);
+	EXPECT_EQ(0, memcmp(CONTENTS, readbuf, bufsize));
+
+	leak(fd);
+}
+
 /* fuse_init_out.time_gran controls the granularity of timestamps */
 TEST_P(TimeGran, timestamps_during_setattr)
 {

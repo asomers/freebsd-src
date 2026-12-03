@@ -269,16 +269,18 @@ fuse_internal_cache_attrs(struct vnode *vp, struct fuse_attr *attr,
 	if (vnode_isreg(vp) &&
 	    fvdat->cached_attrs.va_size != VNOVAL &&
 	    fvdat->flag & FN_SIZECHANGE &&
-	    attr->size != fvdat->cached_attrs.va_size)
+	    attr->size > fvdat->cached_attrs.va_size)
 	{
 		if (data->cache_mode == FUSE_CACHE_WB)
 		{
 			const char *msg;
 
 			/*
-			 * The server changed the file's size even though we're
-			 * using writeback cacheing and and we have outstanding
-			 * dirty writes!  That's a server bug.
+			 * The server grew the file even though we're using
+			 * writeback cacheing and and we have outstanding
+			 * dirty writes!  That's a server bug.  A smaller size
+			 * is not a bug: it may reflect writes in the WB cache
+			 * that haven't been pushed to the server yet.
 			 */
 			if (fuse_libabi_geq(data, 7, 23)) {
 				msg = "writeback cache incoherent!  "
@@ -310,6 +312,17 @@ fuse_internal_cache_attrs(struct vnode *vp, struct fuse_attr *attr,
 			    "documentation.");
 		}
 	}
+
+	/*
+	 * While FN_SIZECHANGE is set the file has been extended by writes that
+	 * the server may not have seen yet, so the server's idea of the size
+	 * is stale.  Keep ours.  Adopting the server's would discard the dirty
+	 * buffers past its EOF, and fuse_vnode_savesize would then truncate
+	 * the file on the server too.
+	 */
+	if (vnode_isreg(vp) && (fvdat->flag & FN_SIZECHANGE) != 0 &&
+	    fvdat->cached_attrs.va_size != VNOVAL)
+		attr->size = fvdat->cached_attrs.va_size;
 
 	/* Fix our buffers if the filesize changed without us knowing */
 	if (vnode_isreg(vp) && attr->size != fvdat->cached_attrs.va_size) {
@@ -918,8 +931,6 @@ fuse_internal_do_getattr(struct vnode *vp, struct vattr *vap,
 	vtyp = IFTOVT(fao->attr.mode);
 
 	CACHED_ATTR_LOCK(vp);
-	if (fvdat->flag & FN_SIZECHANGE)
-		fao->attr.size = fvdat->cached_attrs.va_size;
 	if (fvdat->flag & FN_ATIMECHANGE) {
 		fao->attr.atime = fvdat->cached_attrs.va_atime.tv_sec;
 		fao->attr.atimensec = fvdat->cached_attrs.va_atime.tv_nsec;
@@ -1145,6 +1156,7 @@ int fuse_internal_setattr(struct vnode *vp, struct vattr *vap,
 	pid_t pid = td->td_proc->p_pid;
 	struct fuse_data *data;
 	int err = 0;
+	bool sizechanged = false;
 	__enum_uint8(vtype) vtyp;
 
 	ASSERT_CACHED_ATTRS_LOCKED(vp);
@@ -1182,7 +1194,7 @@ int fuse_internal_setattr(struct vnode *vp, struct vattr *vap,
 			fsai->fh = fufh->fh_id;
 			fsai->valid |= FATTR_FH;
 		}
-		VTOFUD(vp)->flag &= ~FN_SIZECHANGE;
+		sizechanged = true;
 	}
 	if (vap->va_atime.tv_sec != VNOVAL) {
 		fsai->atime = vap->va_atime.tv_sec;
@@ -1246,6 +1258,9 @@ int fuse_internal_setattr(struct vnode *vp, struct vattr *vap,
 	if (err == 0) {
 		struct fuse_attr_out *fao = (struct fuse_attr_out*)fdi.answ;
 		fuse_vnode_undirty_cached_timestamps(vp, true);
+		/* The server now has the size; take its answer as given. */
+		if (sizechanged)
+			fvdat->flag &= ~FN_SIZECHANGE;
 		fuse_internal_cache_attrs(vp, &fao->attr, fao->attr_valid,
 			fao->attr_valid_nsec, NULL, false);
 		getnanouptime(&fvdat->last_local_modify);
