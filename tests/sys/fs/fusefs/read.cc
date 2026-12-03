@@ -124,6 +124,24 @@ class ReadAhead: public Read,
 	}
 };
 
+/*
+ * One block of readahead and no clustering, so the block after the one being
+ * copied is a separate FUSE_READ.
+ */
+class ReadAheadShort: public Read {
+	virtual void SetUp() {
+		int val;
+		const char *node = "vfs.maxbcachebuf";
+		size_t size = sizeof(val);
+
+		ASSERT_EQ(0, sysctlbyname(node, &val, &size, NULL, 0))
+			<< strerror(errno);
+		m_maxreadahead = val;
+		m_noclusterr = true;
+		Read::SetUp();
+	}
+};
+
 class ReadMaxRead: public Read {
 	virtual void SetUp() {
 		m_maxread = 16384;
@@ -1260,78 +1278,58 @@ TEST_F(Read, mmap_eof)
 }
 
 /*
- * During VOP_GETPAGES, the FUSE server fails a FUSE_GETATTR operation.  This
- * almost certainly indicates a buggy FUSE server, and our goal should be not
- * to panic.  Instead, generate SIGBUS.
+ * A page fault finds that the whole block holding the page is beyond the
+ * server's EOF, because the file was truncated server-side.  The fault must
+ * complete, with zeros, without asking the server for the file's size.  The
+ * kernel can't change the size during the fault.  It used to try, and then
+ * either retried the read forever or slept forever on a page that the fault
+ * itself had busied.  The size should be corrected afterwards.
  */
-TEST_F(ReadSigbus, mmap_getblksz_fail)
+TEST_F(Read, mmap_eof_of_whole_buffer)
 {
 	const char FULLPATH[] = "mountpoint/some_file.txt";
 	const char RELPATH[] = "some_file.txt";
-	const char *CONTENTS = "abcdefgh";
-	struct sigaction sa;
-	Sequence seq;
 	uint64_t ino = 42;
 	int fd;
 	ssize_t len;
-	size_t bufsize = strlen(CONTENTS);
-	mode_t mode = S_IFREG | 0644;
-	void *p;
+	uint64_t offset = m_maxbcachebuf;
+	off_t old_filesize = 2 * m_maxbcachebuf;
+	off_t new_filesize = 8;
+	struct stat sb;
+	char *p;
 
-	len = getpagesize();
+	len = old_filesize;
 
-	FuseTest::expect_lookup(RELPATH, ino, mode, bufsize, 1, 0);
-	/* Expect two GETATTR calls that succeed, followed by one that fail. */
-	EXPECT_CALL(*m_mock, process(
-		ResultOf([=](auto in) {
-			return (in.header.opcode == FUSE_GETATTR &&
-				in.header.nodeid == ino);
-		}, Eq(true)),
-		_)
-	).Times(2)
-	.InSequence(seq)
-	.WillRepeatedly(Invoke(ReturnImmediate([=](auto i __unused, auto& out) {
-		SET_OUT_HEADER_LEN(out, attr);
-		out.body.attr.attr.ino = ino;
-		out.body.attr.attr.mode = mode;
-		out.body.attr.attr.size = bufsize;
-		out.body.attr.attr_valid = 0;
-	})));
-	EXPECT_CALL(*m_mock, process(
-		ResultOf([=](auto in) {
-			return (in.header.opcode == FUSE_GETATTR &&
-				in.header.nodeid == ino);
-		}, Eq(true)),
-		_)
-	).InSequence(seq)
-	.WillRepeatedly(Invoke(ReturnErrno(EIO)));
+	expect_lookup(RELPATH, ino, old_filesize);
 	expect_open(ino, 0, 1);
 	EXPECT_CALL(*m_mock, process(
 		ResultOf([=](auto in) {
-			return (in.header.opcode == FUSE_READ);
+			return (in.header.opcode == FUSE_READ &&
+				in.header.nodeid == ino &&
+				in.body.read.fh == Read::FH &&
+				in.body.read.offset == offset &&
+				in.body.read.size == (uint32_t)m_maxbcachebuf);
 		}, Eq(true)),
 		_)
-	).Times(0);
+	).WillOnce(Invoke(ReturnImmediate([=](auto in __unused, auto& out) {
+		/* Nothing there any more */
+		out.header.len = sizeof(struct fuse_out_header);
+	})));
+	expect_getattr(ino, new_filesize);
 
 	fd = open(FULLPATH, O_RDONLY);
 	ASSERT_LE(0, fd) << strerror(errno);
 
-	p = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
+	p = (char*)mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
 	ASSERT_NE(MAP_FAILED, p) << strerror(errno);
 
-	/* Accessing the mapped page should return SIGBUS.  */
-	bzero(&sa, sizeof(sa));
-	sa.sa_handler = SIG_DFL;
-	sa.sa_sigaction = handle_sigbus;
-	sa.sa_flags = SA_RESETHAND | SA_SIGINFO;
-	ASSERT_EQ(0, sigaction(SIGBUS, &sa, NULL)) << strerror(errno);
-	if (setjmp(ReadSigbus::s_jmpbuf) == 0) {
-		atomic_signal_fence(std::memory_order::memory_order_seq_cst);
-		volatile char x __unused = *(volatile char*)p;
-		FAIL() << "shouldn't get here";
-	}
+	/* The fault should return, rather than hang */
+	EXPECT_EQ(0, p[offset]);
 
-	ASSERT_EQ(p, ReadSigbus::s_si_addr);
+	/* And the file size should be corrected afterwards */
+	ASSERT_EQ(0, fstat(fd, &sb)) << strerror(errno);
+	EXPECT_EQ(new_filesize, sb.st_size);
+
 	ASSERT_EQ(0, munmap(p, len)) << strerror(errno);
 	leak(fd);
 }
@@ -1598,6 +1596,48 @@ TEST_P(ReadAhead, readahead) {
 
 	ASSERT_EQ(bufsize, read(fd, rbuf, bufsize)) << strerror(errno);
 	ASSERT_EQ(0, memcmp(rbuf, contents, bufsize));
+
+	leak(fd);
+	delete[] rbuf;
+	delete[] contents;
+}
+
+/*
+ * The block after the one being copied comes up short during readahead.
+ * read(2) must return that short tail, not stop at the end of the earlier
+ * block.
+ */
+TEST_F(ReadAheadShort, readahead_short) {
+	const char FULLPATH[] = "mountpoint/some_file.txt";
+	const char RELPATH[] = "some_file.txt";
+	const char *TAIL = "abcdefgh";
+	uint64_t ino = 42;
+	int fd;
+	ssize_t bufsize = 2 * m_maxbcachebuf;
+	ssize_t taillen = strlen(TAIL);
+	ssize_t filesize = bufsize;
+	char *rbuf, *contents;
+
+	contents = new char[bufsize];
+	memset(contents, 'X', m_maxbcachebuf);
+	memcpy(contents + m_maxbcachebuf, TAIL, taillen);
+	rbuf = new char[bufsize]();
+
+	expect_lookup(RELPATH, ino, filesize);
+	expect_open(ino, 0, 1);
+	expect_read(ino, 0, m_maxbcachebuf, m_maxbcachebuf, contents);
+	expect_read(ino, m_maxbcachebuf, m_maxbcachebuf, taillen,
+	    contents + m_maxbcachebuf);
+
+	fd = open(FULLPATH, O_RDONLY);
+	ASSERT_LE(0, fd) << strerror(errno);
+
+	/* Set the internal readahead counter to a "large" value */
+	ASSERT_EQ(0, fcntl(fd, F_READAHEAD, 1'000'000'000)) << strerror(errno);
+
+	ASSERT_EQ(m_maxbcachebuf + taillen, read(fd, rbuf, bufsize))
+	    << strerror(errno);
+	ASSERT_EQ(0, memcmp(rbuf, contents, m_maxbcachebuf + taillen));
 
 	leak(fd);
 	delete[] rbuf;

@@ -476,6 +476,28 @@ fuse_vnode_setsize(struct vnode *vp, off_t newsize, bool from_server)
 	return err;
 }
 
+/*
+ * Lower the cached file size, leaving the buffer cache and the VM object to
+ * be truncated the next time the vnode is locked.  For callers that have
+ * learned of a server-side truncation while holding a buffer or busy pages,
+ * and so cannot truncate anything themselves.
+ */
+void
+fuse_vnode_setsize_delayed(struct vnode *vp, off_t newsize)
+{
+	struct fuse_vnode_data *fvdat = VTOFUD(vp);
+
+	ASSERT_CACHED_ATTRS_LOCKED(vp);
+
+	if (!vnode_isreg(vp) || fvdat->cached_attrs.va_size == VNOVAL ||
+	    newsize >= (off_t)fvdat->cached_attrs.va_size)
+		return;
+
+	fvdat->cached_attrs.va_size = newsize;
+	fvdat->flag |= FN_DELAYED_TRUNCATE;
+	vn_delayed_setsize(vp);
+}
+
 /* Immediately set the vnode's size in the pager */
 int
 fuse_vnode_setsize_immediate(struct vnode *vp, bool shrink)

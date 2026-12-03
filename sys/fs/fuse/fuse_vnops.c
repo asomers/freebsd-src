@@ -2710,14 +2710,24 @@ static int
 fuse_gbp_getblksz(struct vnode *vp, daddr_t lbn, long *blksz)
 {
 	off_t filesize;
-	int err;
 	const int biosize = fuse_iosize(vp);
 
-	err = fuse_vnode_size(vp, &filesize, NULL, NULL);
-	if (err) {
-		/* This will turn into a SIGBUS */
-		return (EIO);
-	} else if ((off_t)lbn * biosize >= filesize) {
+	/*
+	 * Use the VM object's size, as vfs_bio_getpages does to bound its
+	 * reads.  We must not ask the server here.  Its reply could change
+	 * the file's size, and that can't be done during a page fault: with
+	 * the vnode locked exclusively, truncating the VM object would wait
+	 * for pages that the fault itself has busied.  Nor can we use the
+	 * cached size, which is the smaller one if a truncation is pending
+	 * (FN_DELAYED_TRUNCATE).  A block sized by it might not cover the
+	 * faulting page, which would then never become valid, and
+	 * vfs_bio_getpages would retry forever.
+	 *
+	 * If the server's file has become shorter, the read will come up
+	 * short and fuse_io_strategy will deal with it.
+	 */
+	filesize = vp->v_object->un_pager.vnp.vnp_size;
+	if ((off_t)lbn * biosize >= filesize) {
 		*blksz = 0;
 	} else if ((off_t)(lbn + 1) * biosize > filesize) {
 		*blksz = filesize - (off_t)lbn *biosize;

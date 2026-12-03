@@ -126,6 +126,7 @@ int
 fuse_read_biobackend(struct vnode *vp, struct uio *uio, int ioflag,
     struct ucred *cred, struct fuse_filehandle *fufh, pid_t pid)
 {
+	struct fuse_vnode_data *fvdat = VTOFUD(vp);
 	struct buf *bp;
 	struct mount *mp;
 	struct fuse_data *data;
@@ -203,9 +204,23 @@ fuse_read_biobackend(struct vnode *vp, struct uio *uio, int ioflag,
 	         * Then figure out how many bytes we can copy into the uio.
 	         */
 
+		/*
+		 * A short read, including one from readahead, lowers the
+		 * cached file size.  Copy through that size.  The loop stops
+		 * once uio_offset reaches it.  Stopping here would drop bytes
+		 * already read from the blocks before the short one.  The
+		 * rest of a short buffer is zeros that aren't part of the
+		 * file, and n is limited to the new size.
+		 */
+		CACHED_ATTR_LOCK(vp);
+		if (fvdat->cached_attrs.va_size != VNOVAL &&
+		    (off_t)fvdat->cached_attrs.va_size < filesize)
+			filesize = fvdat->cached_attrs.va_size;
+		CACHED_ATTR_UNLOCK(vp);
+
 		n = 0;
-		if (on < bcount - bp->b_resid)
-			n = MIN((unsigned)(bcount - bp->b_resid - on),
+		if (on < bcount && uio->uio_offset < filesize)
+			n = MIN(MIN(bcount - on, filesize - uio->uio_offset),
 			    uio->uio_resid);
 		if (n > 0) {
 			SDT_PROBE2(fusefs, , io, read_bio_backend_feed, n, bp);
@@ -214,10 +229,6 @@ fuse_read_biobackend(struct vnode *vp, struct uio *uio, int ioflag,
 		vfs_bio_brelse(bp, ioflag);
 		SDT_PROBE4(fusefs, , io, read_bio_backend_end, err,
 			uio->uio_resid, n, bp);
-		if (bp->b_resid > 0) {
-			/* Short read indicates EOF */
-			break;
-		}
 	}
 
 	return (err);
@@ -604,10 +615,12 @@ again:
 				brelse(bp);
 				break;
 			}
-			if (bp->b_resid > 0) {
+			if (fvdat->cached_attrs.va_size != VNOVAL &&
+			    (off_t)fvdat->cached_attrs.va_size < filesize) {
 				/* 
-				 * Short read indicates EOF.  Update file size
-				 * from the server and try again.
+				 * A short read lowered the cached file size,
+				 * indicating EOF.  Update file size from the
+				 * server and try again.
 				 */
 				SDT_PROBE2(fusefs, , io, trace, 1,
 					"Short read during a RMW");
@@ -803,11 +816,6 @@ fuse_io_strategy(struct vnode *vp, struct buf *bp)
 
 		uiop->uio_offset = ((off_t)bp->b_lblkno) * biosize;
 		error = fuse_read_directbackend(vp, uiop, cred, fufh);
-		/* 
-		 * Store the amount we failed to read in the buffer's private
-		 * field, so callers can truncate the file if necessary'
-		 */
-
 		if (!error && uiop->uio_resid) {
 			int nread = bp->b_bcount - uiop->uio_resid;
 			left = uiop->uio_resid;
@@ -827,11 +835,15 @@ fuse_io_strategy(struct vnode *vp, struct buf *bp)
 				 * future truncate that extends the file.
 				 * 
 				 * To prevent lock order problems, we must
-				 * truncate the file upstack, not here.
+				 * truncate the file upstack, not here.  But
+				 * do record what we've learned about its size,
+				 * so our callers can tell that this happened.
 				 */
 				SDT_PROBE2(fusefs, , io, trace, 1,
 					"Short read of a clean file");
 				fuse_vnode_clear_attr_cache(vp);
+				fuse_vnode_setsize_delayed(vp,
+				    (off_t)bp->b_lblkno * biosize + nread);
 			} else {
 				/*
 				 * If dirty writes _are_ cached beyond EOF,
@@ -844,9 +856,16 @@ fuse_io_strategy(struct vnode *vp, struct buf *bp)
 				 */
 				SDT_PROBE2(fusefs, , io, trace, 1,
 					"Short read of a dirty file");
-				uiop->uio_resid = 0;
 			}
 			CACHED_ATTR_UNLOCK(vp);
+			/*
+			 * Either way the buffer is complete: what the server
+			 * didn't send is zeros.  Reporting a residual would
+			 * leave the pages beyond it invalid, and a page fault
+			 * on one of them would retry the read forever in
+			 * vfs_bio_getpages.
+			 */
+			uiop->uio_resid = 0;
 		}
 		if (error) {
 			bp->b_ioflags |= BIO_ERROR;
