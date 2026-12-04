@@ -2992,7 +2992,9 @@ fuse_xattrlist_convert(struct fuse_data *data, char *prefix, const char *list,
 			return (EXTERROR(EIO,
 				"The FUSE server returned a malformed list"));
 		}
-		if (bcmp(&list[pos], prefix, prefix_len) == 0 &&
+		if (dist_to_next > prefix_len +
+		    (int)sizeof(extattr_namespace_separator) &&
+		    bcmp(&list[pos], prefix, prefix_len) == 0 &&
 		    list[pos + prefix_len] == extattr_namespace_separator) {
 			len = dist_to_next -
 			    (prefix_len + sizeof(extattr_namespace_separator)) - 1;

@@ -721,6 +721,46 @@ TEST_F(Listxattr, size_only_really_big)
 		<< strerror(errno);
 }
 
+/*
+ * The last name in the list is shorter than the namespace prefix.  The kernel
+ * must skip it without reading past the end of the list.  The list is the
+ * size of a malloc bucket so that a kernel with KASAN will notice if it does.
+ */
+TEST_F(Listxattr, short_last_name)
+{
+	uint64_t ino = 42;
+	int ns = EXTATTR_NAMESPACE_USER;
+	char data[80];
+	char expected[4] = {3, 'f', 'o', 'o'};
+	const char tail[] = "user.foo\0u";
+	char attrs[256];
+
+	/* One long name in the wrong namespace, then "user.foo", then "u" */
+	memset(attrs, 'x', sizeof(attrs));
+	memcpy(attrs, "system.", 7);
+	attrs[sizeof(attrs) - sizeof(tail) - 1] = '\0';
+	memcpy(&attrs[sizeof(attrs) - sizeof(tail)], tail, sizeof(tail));
+
+	expect_lookup(RELPATH, ino, S_IFREG | 0644, 0, 1);
+	expect_listxattr(ino, 0,
+		ReturnImmediate([&](auto in __unused, auto& out) {
+			out.body.listxattr.size = sizeof(attrs);
+			SET_OUT_HEADER_LEN(out, listxattr);
+		})
+	);
+
+	expect_listxattr(ino, sizeof(attrs),
+	ReturnImmediate([&](auto in __unused, auto& out) {
+		memcpy((void*)out.body.bytes, attrs, sizeof(attrs));
+		out.header.len = sizeof(fuse_out_header) + sizeof(attrs);
+	}));
+
+	ASSERT_EQ(static_cast<ssize_t>(sizeof(expected)),
+		extattr_list_file(FULLPATH, ns, data, sizeof(data)))
+		<< strerror(errno);
+	ASSERT_EQ(0, memcmp(expected, data, sizeof(expected)));
+}
+
 /* 
  * List all of the user attributes of a file which has both user and system
  * attributes
