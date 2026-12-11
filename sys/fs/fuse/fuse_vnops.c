@@ -630,7 +630,6 @@ fuse_vnop_advlock(struct vop_advlock_args *ap)
 	fli->lk.pid = td->td_proc->p_pid;
 
 	err = fdisp_wait_answ(&fdi);
-	fdisp_destroy(&fdi);
 
 	if (err == 0 && op == FUSE_GETLK) {
 		flo = fdi.answ;
@@ -646,6 +645,7 @@ fuse_vnop_advlock(struct vop_advlock_args *ap)
 			fl->l_start = flo->lk.start;
 		}
 	}
+	fdisp_destroy(&fdi);
 
 out:
 	VOP_UNLOCK(vp);
