@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# Copyright (c) 2024 ConnectWise
+# Copyright (c) 2024-2026 ConnectWise
 # All rights reserved.
 #
 # Redistribution and use in source and binary forms, with or without
@@ -63,7 +63,41 @@ remove_lun_with_atime_cleanup()
 	umount $PWD/mnt
 }
 
+# ctl_be_block_flush_file() calls VOP_FSYNC with MNT_NOWAIT when SYNCHRONIZE
+# CACHE is sent with the IMMED bit.  On a fusefs-backed LUN that is
+# fuse_vnop_fsync().
+atf_test_case sync_cache_immed cleanup
+sync_cache_immed_head()
+{
+	atf_set "descr" "SYNCHRONIZE CACHE with IMMED fsyncs a fuse-backed LUN"
+	atf_set "require.user" "root"
+	atf_set "require.progs" "fuse-ext2 mkfs.ext2 camcontrol ctladm"
+}
+sync_cache_immed_body()
+{
+	MOUNTPOINT=$PWD/mnt
+	atf_check mkdir $MOUNTPOINT
+	atf_check truncate -s 1g ext2.img
+	atf_check mkfs.ext2 -q ext2.img
+	atf_check fuse-ext2 -o allow_other,rw+ ext2.img $MOUNTPOINT
+
+	atf_check truncate -s 1m $MOUNTPOINT/file
+	create_block -o file=$MOUNTPOINT/file
+
+	# Distinct access modes create two FUSE file handles.  Both stay open
+	# while SYNCHRONIZE CACHE runs, so fuse_internal_fsync visits each one.
+	# Opcode 0x35 is SYNCHRONIZE CACHE(10).  Byte 2 bit 1 is SSC_IMMED.
+	{ atf_check camcontrol cmd "$dev" -c "35 02 00 00 00 00 00 00 00 00"; } \
+		3<"$MOUNTPOINT/file" 4>"$MOUNTPOINT/file"
+}
+sync_cache_immed_cleanup()
+{
+	cleanup
+	umount $PWD/mnt
+}
+
 atf_init_test_cases()
 {
 	atf_add_test_case remove_lun_with_atime
+	atf_add_test_case sync_cache_immed
 }

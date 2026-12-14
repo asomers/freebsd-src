@@ -394,7 +394,7 @@ fuse_internal_fsync(struct vnode *vp,
 	 */
 	LIST_FOREACH(fufh, &fvdat->handles, next) {
 		fdi.iosize = sizeof(*ffsi);
-		if (ffsi == NULL)
+		if (fdi.tick == NULL)
 			fdisp_make_vp(&fdi, op, vp, td, NULL);
 		else
 			fdisp_refresh_vp(&fdi, op, vp, td, NULL);
@@ -408,9 +408,16 @@ fuse_internal_fsync(struct vnode *vp,
 		if (waitfor == MNT_WAIT) {
 			err = fdisp_wait_answ(&fdi);
 		} else {
+			/*
+			 * The message and answer queues own this ticket until
+			 * the daemon replies.  It stays on the answer list, so
+			 * the next handle needs a new ticket.
+			 */
 			fuse_insert_callback(fdi.tick,
 				fuse_internal_fsync_callback);
 			fuse_insert_message(fdi.tick, false);
+			fdisp_destroy(&fdi);
+			fdi.tick = NULL;
 		}
 		if (err == ENOSYS) {
 			/* ENOSYS means "success, and don't call again" */
@@ -419,7 +426,8 @@ fuse_internal_fsync(struct vnode *vp,
 			break;
 		}
 	}
-	fdisp_destroy(&fdi);
+	if (fdi.tick != NULL)
+		fdisp_destroy(&fdi);
 
 	return err;
 }
