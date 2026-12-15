@@ -303,6 +303,31 @@ TEST_F(Access, eacces_no_cached_attrs)
 	ASSERT_EQ(EACCES, errno);
 }
 
+/*
+ * If FUSE_GETATTR fails during fuse_internal_access, then that error must be
+ * returned.
+ */
+TEST_F(Access, getattr_eio)
+{
+	const char FULLPATH[] = "mountpoint/some_file.txt";
+	const char RELPATH[] = "some_file.txt";
+	uint64_t ino = 42;
+	mode_t	access_mode = R_OK;
+
+	expect_getattr(FUSE_ROOT_ID, S_IFDIR | 0755, 0, 1);
+	expect_lookup(RELPATH, ino, S_IFREG | 0644, 0);
+	EXPECT_CALL(*m_mock, process(
+		ResultOf([=](auto in) {
+			return (in.header.opcode == FUSE_GETATTR &&
+				in.header.nodeid == ino);
+		}, Eq(true)),
+		_)
+	).WillOnce(Invoke(ReturnErrno(EIO)));
+
+	ASSERT_EQ(-1, access(FULLPATH, access_mode));
+	ASSERT_EQ(EIO, errno);
+}
+
 TEST_F(Access, ok)
 {
 	const char FULLPATH[] = "mountpoint/some_file.txt";
