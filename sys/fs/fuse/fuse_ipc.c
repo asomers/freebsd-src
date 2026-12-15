@@ -139,6 +139,7 @@ fuse_interrupt_callback(struct fuse_ticket *tick, struct uio *uio)
 	struct fuse_ticket *otick, *x_tick;
 	struct fuse_interrupt_in *fii;
 	struct fuse_data *data = tick->tk_data;
+	int err;
 	bool found = false;
 
 	fii = (struct fuse_interrupt_in*)((char*)tick->tk_ms_fiov.base +
@@ -148,6 +149,7 @@ fuse_interrupt_callback(struct fuse_ticket *tick, struct uio *uio)
 	TAILQ_FOREACH_SAFE(otick, &data->aw_head, tk_aw_link, x_tick) {
 		if (otick->tk_unique == fii->unique) {
 			found = true;
+			refcount_acquire(&otick->tk_refcount);
 			break;
 		}
 	}
@@ -155,7 +157,7 @@ fuse_interrupt_callback(struct fuse_ticket *tick, struct uio *uio)
 
 	if (!found) {
 		/* Original is already complete.  Just return */
-		return 0;
+		return (0);
 	}
 
 	/* Clear the original ticket's interrupt association */
@@ -163,7 +165,7 @@ fuse_interrupt_callback(struct fuse_ticket *tick, struct uio *uio)
 
 	if (tick->tk_aw_ohead.error == ENOSYS) {
 		fsess_set_notimpl(data->mp, FUSE_INTERRUPT);
-		return 0;
+		err = 0;
 	} else if (tick->tk_aw_ohead.error == EAGAIN) {
 		/* 
 		 * There are two reasons we might get this:
@@ -176,11 +178,13 @@ fuse_interrupt_callback(struct fuse_ticket *tick, struct uio *uio)
 		 */
 		/* Resend */
 		fuse_interrupt_send(otick, EINTR);
-		return 0;
+		err = 0;
 	} else {
 		/* Illegal FUSE_INTERRUPT response */
-		return EINVAL;
+		err = EINVAL;
 	}
+	fuse_ticket_drop(otick);
+	return (err);
 }
 
 /* Interrupt the operation otick.  Return err as its error code */
