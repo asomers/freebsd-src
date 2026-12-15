@@ -201,7 +201,9 @@ fuse_internal_access(struct vnode *vp,
 	if (dataflags & FSESS_DEFAULT_PERMISSIONS) {
 		struct vattr va;
 
-		fuse_internal_getattr(vp, &va, cred, td);
+		err = fuse_internal_getattr(vp, &va, cred, td);
+		if (err != 0)
+			return (err);
 		return vaccess(vp->v_type, va.va_mode, va.va_uid,
 		    va.va_gid, mode, cred);
 	}
