@@ -243,12 +243,9 @@ fuse_internal_access(struct vnode *vp,
 }
 
 /*
- * Cache FUSE attributes from attr, in attribute cache associated with vnode
- * 'vp'.  Optionally, if argument 'vap' is not NULL, store a copy of the
- * converted attributes there as well.
- *
- * If the nominal attribute cache TTL is zero, do not cache on the 'vp' (but do
- * return the result to the caller).
+ * Cache FUSE attributes from attr, in the attribute cache associated with
+ * vnode 'vp'.  If argument 'vap' is not NULL, store a copy of the converted
+ * attributes there as well.
  */
 void
 fuse_internal_cache_attrs(struct vnode *vp, struct fuse_attr *attr,
@@ -320,13 +317,7 @@ fuse_internal_cache_attrs(struct vnode *vp, struct fuse_attr *attr,
 		fvdat->cached_attrs.va_size = attr->size;
 	}
 
-	if (attr_valid > 0 || attr_valid_nsec > 0)
-		vp_cache_at = &(fvdat->cached_attrs);
-	else if (vap != NULL)
-		vp_cache_at = vap;
-	else
-		return;
-
+	vp_cache_at = &fvdat->cached_attrs;
 	vp_cache_at->va_fsid = mp->mnt_stat.f_fsid.val[0];
 	vp_cache_at->va_fileid = attr->ino;
 	vp_cache_at->va_mode = attr->mode & ~S_IFMT;
@@ -350,7 +341,7 @@ fuse_internal_cache_attrs(struct vnode *vp, struct fuse_attr *attr,
 	vp_cache_at->va_bytes = attr->blocks * S_BLKSIZE;
 	vp_cache_at->va_flags = 0;
 
-	if (vap != vp_cache_at && vap != NULL)
+	if (vap != NULL)
 		memcpy(vap, vp_cache_at, sizeof(*vap));
 }
 
@@ -1285,10 +1276,30 @@ fuse_internal_clear_suid_on_write(struct vnode *vp, struct ucred *cred,
 
 	if (dataflags & FSESS_DEFAULT_PERMISSIONS) {
 		if (priv_check_cred(cred, PRIV_VFS_RETAINSUGID)) {
-			fuse_internal_getattr(vp, &va, cred, td);
-			if (va.va_mode & (S_ISUID | S_ISGID)) {
-				mode_t mode = va.va_mode & ~(S_ISUID | S_ISGID);
+			mode_t mode;
+			int err;
+
+			err = fuse_internal_getattr(vp, &va, cred, td);
+			if (err == 0) {
+				mode = va.va_mode;
+			} else {
+				/*
+				 * Having already completed the write, we
+				 * musn't fail to clear SUID just because
+				 * getattr failed.  There is a mode in the
+				 * cache.  There must be, because VOP_ACCESS
+				 * has already finished by this point.  Use the
+				 * cached mode even if it has expired.
+				 */
+				CACHED_ATTR_LOCK(vp);
+				mode = VTOFUD(vp)->cached_attrs.va_mode;
+				MPASS(mode != (mode_t)VNOVAL);
+				CACHED_ATTR_UNLOCK(vp);
+			}
+			if (mode & (S_ISUID | S_ISGID)) {
 				/* Clear all vattr fields except mode */
+				mode &= ~(S_ISUID | S_ISGID);
+
 				vattr_null(&va);
 				va.va_mode = mode;
 
