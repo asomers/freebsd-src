@@ -740,13 +740,31 @@ fuse_body_audit(struct fuse_ticket *ftick, size_t blen)
 		break;
 
 	case FUSE_GETXATTR:
-	case FUSE_LISTXATTR:
 		/*
-		 * These can have varying response lengths, and 0 length
+		 * This can have a varying response length, and 0 length
 		 * isn't necessarily invalid.
 		 */
 		err = 0;
 		break;
+
+	case FUSE_LISTXATTR:
+		{
+			struct fuse_listxattr_in *fli;
+
+			fli = (struct fuse_listxattr_in *)(
+			    (char *)ftick->tk_ms_fiov.base +
+			    sizeof(struct fuse_in_header));
+			/*
+			 * A size query returns fuse_listxattr_out.  A data
+			 * query must not return more bytes than it requested.
+			 */
+			if (fli->size == 0)
+			    err = (blen == sizeof(struct fuse_listxattr_out)) ?
+				    0 : EINVAL;
+			else
+				err = (blen <= fli->size) ? 0 : EINVAL;
+			break;
+		}
 
 	case FUSE_REMOVEXATTR:
 		err = (blen == 0) ? 0 : EINVAL;

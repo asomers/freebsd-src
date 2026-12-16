@@ -2974,9 +2974,9 @@ out:
  */
 static int
 fuse_xattrlist_convert(struct fuse_data *data, char *prefix, const char *list,
-    int list_len, char *bsd_list, int *bsd_list_len)
+    size_t list_len, char *bsd_list, size_t *bsd_list_len)
 {
-	int len, pos, dist_to_next, prefix_len;
+	size_t len, pos, dist_to_next, prefix_len;
 
 	pos = 0;
 	*bsd_list_len = 0;
@@ -3052,8 +3052,10 @@ fuse_vnop_listextattr(struct vop_listextattr_args *ap)
 	char *prefix;
 	char *bsd_list = NULL;
 	char *linux_list;
-	int bsd_list_len;
-	int linux_list_len;
+	size_t bsd_list_len;
+	size_t linux_list_len;
+	uint32_t list_size;
+	const uint32_t linux_xattr_list_max = 65536;	
 	int err;
 
 	if (fuse_isdeadfs(vp))
@@ -3097,19 +3099,25 @@ fuse_vnop_listextattr(struct vop_listextattr_args *ap)
 	}
 
 	list_xattr_out = fdi.answ;
-	linux_list_len = list_xattr_out->size;
-	if (linux_list_len == 0) {
-		if (ap->a_size != NULL)
-			*ap->a_size = linux_list_len;
+	list_size = list_xattr_out->size;
+	if (list_size > linux_xattr_list_max) {
+		err = EXTERROR(EIO, "The server returned an oversized "
+		    "LISTXATTR response");
 		goto out;
 	}
+	if (list_size == 0) {
+		if (ap->a_size != NULL)
+			*ap->a_size = 0;
+		goto out;
+	}
+	linux_list_len = list_size;
 
 	/*
 	 * Retrieve Linux / FUSE compatible list values.
 	 */
 	fdisp_refresh_vp(&fdi, FUSE_LISTXATTR, vp, td, cred);
 	list_xattr_in = fdi.indata;
-	list_xattr_in->size = linux_list_len;
+	list_xattr_in->size = list_size;
 
 	err = fdisp_wait_answ(&fdi);
 	if (err == ERANGE) {

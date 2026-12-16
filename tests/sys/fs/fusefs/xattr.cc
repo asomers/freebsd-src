@@ -721,6 +721,57 @@ TEST_F(Listxattr, size_only_really_big)
 		<< strerror(errno);
 }
 
+/*
+ * The server advertises a list larger than the kernel will allocate, but
+ * still small enough to fit in a signed int.
+ */
+TEST_F(Listxattr, over_max)
+{
+	uint64_t ino = 42;
+	int ns = EXTATTR_NAMESPACE_USER;
+
+	expect_lookup(RELPATH, ino, S_IFREG | 0644, 0, 1);
+	expect_listxattr(ino, 0, ReturnImmediate([](auto i __unused, auto& out) {
+		out.body.listxattr.size = 65537;
+		SET_OUT_HEADER_LEN(out, listxattr);
+	}));
+	EXPECT_CALL(*m_mock, process(
+		ResultOf([](auto in) {
+			return (in.header.opcode == FUSE_LISTXATTR &&
+				in.body.listxattr.size != 0);
+		}, Eq(true)),
+		_)
+	).Times(0);
+
+	ASSERT_EQ(-1, extattr_list_file(FULLPATH, ns, NULL, 0));
+	ASSERT_EQ(EIO, errno);
+}
+
+/*
+ * The server advertises a list size that does not fit in a positive int.
+ */
+TEST_F(Listxattr, huge_size)
+{
+	uint64_t ino = 42;
+	int ns = EXTATTR_NAMESPACE_USER;
+
+	expect_lookup(RELPATH, ino, S_IFREG | 0644, 0, 1);
+	expect_listxattr(ino, 0, ReturnImmediate([](auto i __unused, auto& out) {
+		out.body.listxattr.size = 0x80000000;
+		SET_OUT_HEADER_LEN(out, listxattr);
+	}));
+	EXPECT_CALL(*m_mock, process(
+		ResultOf([](auto in) {
+			return (in.header.opcode == FUSE_LISTXATTR &&
+				in.body.listxattr.size != 0);
+		}, Eq(true)),
+		_)
+	).Times(0);
+
+	ASSERT_EQ(-1, extattr_list_file(FULLPATH, ns, NULL, 0));
+	ASSERT_EQ(EIO, errno);
+}
+
 /* 
  * List all of the user attributes of a file which has both user and system
  * attributes
