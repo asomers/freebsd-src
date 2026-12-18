@@ -1267,7 +1267,7 @@ TEST_F(Rename, ok_to_remove_src_because_of_stickiness)
 
 // Don't update atime during close after read, if we lack permissions to write
 // that file.
-TEST_F(Read, atime_during_close)
+TEST_F(Read, atime_during_close_without_write_permission)
 {
 	const char FULLPATH[] = "mountpoint/some_file.txt";
 	const char RELPATH[] = "some_file.txt";
@@ -1301,6 +1301,83 @@ TEST_F(Read, atime_during_close)
 	ASSERT_EQ(fsize, read(fd, buf, bufsize)) << strerror(errno);
 
 	close(fd);
+}
+
+/*
+ * If attributes are not cached and FUSE_GETATTR fails during close we must not
+ * try to clear atime.
+ */
+TEST_F(Read, atime_during_close_after_getattr_fails)
+{
+	const char FULLPATH[] = "mountpoint/some_file.txt";
+	const char RELPATH[] = "some_file.txt";
+	Sequence seq;
+	uint64_t ino = 42;
+	int fd;
+	const char CONTENTS[] = "abcdefgh";
+	ssize_t fsize = sizeof(CONTENTS) - 1;
+	uint8_t buf[sizeof(CONTENTS)];
+	mode_t mode = S_IFREG | 0644;
+	uid_t uid = geteuid();
+
+	expect_getattr(FUSE_ROOT_ID, S_IFDIR | 0755, UINT64_MAX, 1);
+	EXPECT_LOOKUP(FUSE_ROOT_ID, RELPATH)
+	.WillOnce(Invoke(ReturnImmediate([=](auto in __unused, auto& out) {
+		SET_OUT_HEADER_LEN(out, entry);
+		out.body.entry.attr.mode = mode;
+		out.body.entry.nodeid = ino;
+		out.body.entry.attr.nlink = 1;
+		out.body.entry.attr_valid = 0;
+		out.body.entry.attr_valid_nsec = 0;
+		out.body.entry.attr.size = fsize;
+		out.body.entry.attr.uid = uid;
+	})));
+	/* VOP_ACCESS during open, then the size check in read. */
+	EXPECT_CALL(*m_mock, process(
+		ResultOf([=](auto in) {
+			return (in.header.opcode == FUSE_GETATTR &&
+				in.header.nodeid == ino);
+		}, Eq(true)),
+		_)
+	).Times(3)
+	.InSequence(seq)
+	.WillRepeatedly(Invoke(ReturnImmediate([=](auto i __unused, auto& out) {
+		SET_OUT_HEADER_LEN(out, attr);
+		out.body.attr.attr.ino = ino;
+		out.body.attr.attr.mode = mode;
+		out.body.attr.attr.size = fsize;
+		out.body.attr.attr.uid = uid;
+		out.body.attr.attr_valid = 0;
+		out.body.attr.attr_valid_nsec = 0;
+	})));
+	/* Permission check in close. */
+	EXPECT_CALL(*m_mock, process(
+		ResultOf([=](auto in) {
+			return (in.header.opcode == FUSE_GETATTR &&
+				in.header.nodeid == ino);
+		}, Eq(true)),
+		_)
+	).InSequence(seq)
+	.WillOnce(Invoke(ReturnErrno(EIO)));
+	EXPECT_CALL(*m_mock, process(
+		ResultOf([&](auto in) {
+			return (in.header.opcode == FUSE_SETATTR);
+		}, Eq(true)),
+		_)
+	).Times(0);
+	expect_open(ino, 0, 1);
+	expect_read(ino, 0, fsize, fsize, CONTENTS);
+	expect_flush(ino, 1, ReturnErrno(0));
+	expect_release(ino, FuseTest::FH);
+
+	fd = open(FULLPATH, O_RDONLY);
+	ASSERT_LE(0, fd) << strerror(errno);
+
+	/* Ensure atime will be different than during lookup */
+	nap();
+
+	ASSERT_EQ(fsize, read(fd, buf, sizeof(buf))) << strerror(errno);
+	ASSERT_EQ(0, close(fd)) << strerror(errno);
 }
 
 TEST_F(Setattr, ok)
