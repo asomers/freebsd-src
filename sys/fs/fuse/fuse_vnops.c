@@ -3305,7 +3305,6 @@ fuse_vnop_delayed_setsize(struct vop_delayed_setsize_args *ap)
 		return (0);
 
 	err = fuse_vnode_setsize_immediate(vp, shrink);
-	fvdat->flag &= ~FN_DELAYED_TRUNCATE;
 
 	return (err);
 }

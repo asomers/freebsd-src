@@ -468,8 +468,8 @@ fuse_vnode_setsize(struct vnode *vp, off_t newsize, bool from_server)
 	if (VOP_ISLOCKED(vp) == LK_EXCLUSIVE) {
 		err = fuse_vnode_setsize_immediate(vp, newsize < oldsize);
 	} else {
-		/* Without an exclusive vnode lock, we must defer the operation */
-		fvdat->flag |= FN_DELAYED_TRUNCATE;
+		if (newsize < oldsize)
+			fvdat->flag |= FN_DELAYED_TRUNCATE;
 		vn_delayed_setsize(vp);
 	}
 
@@ -511,6 +511,7 @@ fuse_vnode_setsize_immediate(struct vnode *vp, bool shrink)
 	MPASS(fvdat);
 	ASSERT_VOP_ELOCKED(vp, __func__);
 
+	fvdat->flag &= ~FN_DELAYED_TRUNCATE;
 	iosize = fuse_iosize(vp);
 	newsize = fvdat->cached_attrs.va_size;
 
