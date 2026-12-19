@@ -910,6 +910,8 @@ fuse_internal_do_getattr(struct vnode *vp, struct vattr *vap,
 	struct fuse_getattr_in *fgai;
 	struct fuse_attr_out *fao;
 	__enum_uint8(vtype) vtyp;
+	daddr_t end_lbn;
+	bool inval;
 	int err;
 
 	fdisp_init(&fdi, sizeof(*fgai));
@@ -947,7 +949,15 @@ fuse_internal_do_getattr(struct vnode *vp, struct vattr *vap,
 	fuse_internal_cache_attrs(vp, &fao->attr, fao->attr_valid,
 		fao->attr_valid_nsec, vap, true);
 
+	inval = (fvdat->flag & FN_INVAL_CACHE) != 0;
+	if (inval) {
+		fvdat->flag &= ~FN_INVAL_CACHE;
+		end_lbn = howmany(fvdat->cached_attrs.va_size,
+		    fuse_iosize(vp));
+	}
 	CACHED_ATTR_UNLOCK(vp);
+	if (inval)
+		v_inval_buf_range(vp, 0, end_lbn, fuse_iosize(vp));
 	if (vtyp != vnode_vtype(vp)) {
 		fuse_internal_vnode_disappear(vp);
 		err = ENOENT;

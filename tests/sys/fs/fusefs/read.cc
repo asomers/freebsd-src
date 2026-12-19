@@ -561,6 +561,109 @@ TEST_F(AsyncReadNoAttrCache, read_sizechange)
 	leak(fd);
 }
 
+/*
+ * When the server grows the file during an uncached VOP_READ taken with only
+ * a shared vnode lock, fuse_vnode_setsize must invalidate the stale cached
+ * block before the read is satisfied, not after.  Otherwise the read could
+ * return data cached before the server-side change, even though the
+ * invalidation is eventually performed.
+ */
+TEST_F(AsyncReadNoAttrCache, read_sizechange_invalidates)
+{
+	const char FULLPATH[] = "mountpoint/some_file.txt";
+	const char RELPATH[] = "some_file.txt";
+	const char *CONTENTS0 = "abcdefgh";
+	const char *CONTENTS1 = "ABCDEFGHIJ";
+	uint64_t ino = 42;
+	mode_t mode = S_IFREG | 0644;
+	int fd;
+	size_t size0 = strlen(CONTENTS0);
+	size_t size1 = strlen(CONTENTS1);
+	size_t bufsize = size1;
+	uint8_t buf[bufsize];
+	Sequence seq;
+
+	expect_lookup(RELPATH, ino);
+	expect_open(ino, 0, 1);
+	EXPECT_CALL(*m_mock, process(
+		ResultOf([=](auto in) {
+			return (in.header.opcode == FUSE_GETATTR &&
+				in.header.nodeid == ino);
+		}, Eq(true)),
+		_)
+	).Times(2)
+	.InSequence(seq)
+	.WillRepeatedly(Invoke(ReturnImmediate([=](auto i __unused, auto& out)
+	{
+		SET_OUT_HEADER_LEN(out, attr);
+		out.body.attr.attr.ino = ino;
+		out.body.attr.attr.mode = mode;
+		out.body.attr.attr.size = size0;
+		out.body.attr.attr_valid = 0;
+	})));
+	EXPECT_CALL(*m_mock, process(
+		ResultOf([=](auto in) {
+			return (in.header.opcode == FUSE_READ &&
+				in.header.nodeid == ino &&
+				in.body.read.offset == 0 &&
+				in.body.read.size == size0);
+		}, Eq(true)),
+		_)
+	).Times(1)
+	.InSequence(seq)
+	.WillOnce(Invoke(ReturnImmediate([=](auto in __unused, auto& out) {
+		out.header.len = sizeof(struct fuse_out_header) + size0;
+		memmove(out.body.bytes, CONTENTS0, size0);
+	})));
+	EXPECT_CALL(*m_mock, process(
+		ResultOf([=](auto in) {
+			return (in.header.opcode == FUSE_GETATTR &&
+				in.header.nodeid == ino);
+		}, Eq(true)),
+		_)
+	).InSequence(seq)
+	.WillOnce(Invoke(ReturnImmediate([=](auto i __unused, auto& out)
+	{
+		SET_OUT_HEADER_LEN(out, attr);
+		out.body.attr.attr.ino = ino;
+		out.body.attr.attr.mode = mode;
+		out.body.attr.attr.size = size1;
+		out.body.attr.attr_valid = 0;
+	})));
+	EXPECT_CALL(*m_mock, process(
+		ResultOf([=](auto in) {
+			return (in.header.opcode == FUSE_READ &&
+				in.header.nodeid == ino &&
+				in.body.read.offset == 0 &&
+				in.body.read.size == size1);
+		}, Eq(true)),
+		_)
+	).Times(1)
+	.InSequence(seq)
+	.WillOnce(Invoke(ReturnImmediate([=](auto in __unused, auto& out) {
+		out.header.len = sizeof(struct fuse_out_header) + size1;
+		memmove(out.body.bytes, CONTENTS1, size1);
+	})));
+
+	fd = open(FULLPATH, O_RDONLY);
+	ASSERT_LE(0, fd) << strerror(errno);
+
+	ASSERT_EQ(static_cast<ssize_t>(size0), pread(fd, buf, bufsize, 0))
+		<< strerror(errno);
+	ASSERT_EQ(0, memcmp(buf, CONTENTS0, size0));
+
+	/*
+	 * Read again.  This time the server has grown the file and changed
+	 * the contents of the first block.
+	 */
+	bzero(buf, bufsize);
+	ASSERT_EQ(static_cast<ssize_t>(size1), pread(fd, buf, bufsize, 0))
+		<< strerror(errno);
+	ASSERT_EQ(0, memcmp(buf, CONTENTS1, size1));
+
+	leak(fd);
+}
+
 /* The kernel should update the cached atime attribute during a read */
 TEST_F(Read, atime)
 {

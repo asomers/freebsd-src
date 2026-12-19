@@ -459,10 +459,20 @@ fuse_vnode_setsize(struct vnode *vp, off_t newsize, bool from_server)
 		 * The FUSE server changed the file size behind our back.  We
 		 * should invalidate the entire cache.
 		 */
-		daddr_t end_lbn;
+		if (VOP_ISLOCKED(vp) == LK_EXCLUSIVE) {
+			daddr_t end_lbn;
 
-		end_lbn = howmany(newsize, iosize);
-		v_inval_buf_range(vp, 0, end_lbn, iosize);
+			end_lbn = howmany(newsize, iosize);
+			v_inval_buf_range(vp, 0, end_lbn, iosize);
+		} else {
+			/*
+			 * Without LK_EXCLUSIVE, we must hold the
+			 * cached_attr_mtx, and we can't hold that while
+			 * calling v_inval_buf_range, which may sleep.  So
+			 * defer the invalidation.
+			 */
+			fvdat->flag |= FN_INVAL_CACHE;
+		}
 	}
 
 	if (VOP_ISLOCKED(vp) == LK_EXCLUSIVE) {

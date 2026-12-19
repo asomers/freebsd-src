@@ -98,6 +98,13 @@
 /* vop_delayed_setsize should truncate the file */
 #define FN_DELAYED_TRUNCATE	0x00004000
 
+/*
+ * The server grew the file while the attr mutex was held, so the data cache
+ * must be invalidated once the mutex is dropped.  v_inval_buf_range can
+ * sleep, so it must not be called while cached_attr_mtx is held.
+ */
+#define FN_INVAL_CACHE		0x00008000
+
 #define CACHED_ATTR_LOCK(vp)				\
 do {							\
 	ASSERT_VOP_LOCKED(vp, __func__);		\
